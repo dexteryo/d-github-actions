@@ -4,6 +4,13 @@ All notable changes to this repository are documented here. The format follows [
 
 ## [Unreleased]
 
+### Added
+
+- `actions/env-power`: starts and stops the EC2 instances of the `env-schedule` group too, from its `start-ec2-*` and `stop-ec2-*` schedules. Instances start with the databases, before services scale up, and stop after services scale to zero. Every instance is checked together with the databases, so one that cannot be started or stopped fails the run before anything changes. With `wait` on, an instance that does not reach `running` fails the run with its state and state reason. A group without instances behaves as before. For instances the role needs `ec2:DescribeInstances` on `*`, `ec2:StartInstances` and `ec2:StopInstances` on the instances, and `kms:CreateGrant` on the customer-managed key of an encrypted volume.
+- `tests/env-power.test.sh` covers instances; `tests/fixtures/aws-stub.sh` answers the EC2 calls.
+
+`.github/workflows/env-power.yml` still calls `actions/env-power` at `7456d6f`, so it leaves instances alone until it points at the merge commit of this change.
+
 ## [0.8.0] - 2026-11-18
 
 ### Added

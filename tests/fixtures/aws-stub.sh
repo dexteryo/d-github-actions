@@ -50,6 +50,8 @@ case "$1 $2" in
         ;;
       services-only) printf 'example-int-start-svc-api\texample-int-stop-svc-api\n' ;;
       two-databases) printf 'example-int-start-db-ledger\texample-int-start-db-main\texample-int-start-svc-api\texample-int-stop-db-ledger\texample-int-stop-db-main\texample-int-stop-svc-api\n' ;;
+      with-instance) printf 'example-int-start-db-main\texample-int-start-ec2-proxy\texample-int-start-svc-api\texample-int-stop-db-main\texample-int-stop-ec2-proxy\texample-int-stop-svc-api\n' ;;
+      instances-only) printf 'example-int-start-ec2-agent\texample-int-start-ec2-proxy\texample-int-stop-ec2-agent\texample-int-stop-ec2-proxy\n' ;;
       *) printf 'example-int-start-db-main\texample-int-start-svc-api\texample-int-start-svc-auth\texample-int-stop-db-main\texample-int-stop-svc-api\texample-int-stop-svc-auth\n' ;;
     esac
     ;;
@@ -60,10 +62,16 @@ case "$1 $2" in
       if [ "$previous" = "--name" ]; then name=$argument; fi
       previous=$argument
     done
+    if [ "$name" = "${AWS_STUB_UNREADABLE_SCHEDULE:-}" ]; then
+      echo "An error occurred (AccessDeniedException) when calling the GetSchedule operation: not authorized" >&2
+      exit 254
+    fi
     case "$name" in
       *-start-db-main) echo '{"DbInstanceIdentifier":"example-int-postgres"}' ;;
       *-stop-db-main) echo '{"DbInstanceIdentifier":"example-int-postgres"}' ;;
       *-db-ledger) echo '{"DbInstanceIdentifier":"example-int-ledger"}' ;;
+      *-ec2-agent) echo '{"InstanceIds":["i-0fedcba9876543210"]}' ;;
+      *-ec2-proxy) echo '{"InstanceIds":["i-1234567890abcdef0"]}' ;;
       *-start-svc-api) echo '{"Cluster":"example-int","Service":"example-api-int","DesiredCount":2}' ;;
       *-stop-svc-api) echo '{"Cluster":"example-int","Service":"example-api-int","DesiredCount":0}' ;;
       *-start-svc-auth) echo '{"Cluster":"example-int","Service":"example-auth-int","DesiredCount":1}' ;;
@@ -78,6 +86,23 @@ case "$1 $2" in
     ;;
   "rds start-db-instance" | "rds stop-db-instance") echo "{}" ;;
   "rds wait") ;;
+  "ec2 describe-instances")
+    state=${AWS_STUB_INSTANCE_STATE:-running}
+    case "$*" in
+      *i-1234567890abcdef0*) state=${AWS_STUB_SECOND_INSTANCE_STATE:-$state} ;;
+    esac
+    case "$*" in
+      *StateReason.Message*) printf '%s\tClient.InternalError: Client error on launch\n' "$state" ;;
+      *) echo "$state" ;;
+    esac
+    ;;
+  "ec2 start-instances" | "ec2 stop-instances") echo "{}" ;;
+  "ec2 wait")
+    if [ "${AWS_STUB_INSTANCE_WAIT:-}" = failed ]; then
+      echo "Waiter InstanceRunning failed: Max attempts exceeded" >&2
+      exit 255
+    fi
+    ;;
   "ecs update-service") echo "example" ;;
   "ecs wait") ;;
   *)
