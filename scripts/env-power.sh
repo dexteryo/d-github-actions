@@ -47,10 +47,13 @@ targets_of() {
 
 database_inputs=$(targets_of db)
 service_inputs=$(targets_of svc)
+# Command substitution drops errexit, and without it a schedule that cannot be read would be skipped.
+instance_ids=$(set -e; targets_of ec2 | jq -r '.InstanceIds[]')
 mapfile -t databases < <(printf '%s\n' "$database_inputs" | sed '/^$/d' | jq -r '.DbInstanceIdentifier')
 mapfile -t services < <(printf '%s\n' "$service_inputs" | sed '/^$/d' | jq -r '[.Cluster, .Service, (.DesiredCount | tostring)] | @tsv')
+mapfile -t instances < <(printf '%s\n' "$instance_ids" | sed '/^$/d')
 
-if [ "${#databases[@]}" -eq 0 ] && [ "${#services[@]}" -eq 0 ]; then
+if [ "${#databases[@]}" -eq 0 ] && [ "${#services[@]}" -eq 0 ] && [ "${#instances[@]}" -eq 0 ]; then
   echo "no $action schedules found in schedule group $group" >&2
   exit 1
 fi
@@ -59,7 +62,12 @@ database_status() {
   aws rds describe-db-instances --db-instance-identifier "$1" --query 'DBInstances[0].DBInstanceStatus' --output text
 }
 
+instance_state() {
+  aws ec2 describe-instances --instance-ids "$1" --query 'Reservations[0].Instances[0].State.Name' --output text
+}
+
 pending_databases=()
+pending_instances=()
 
 check_databases() {
   local identifier status verb=started
@@ -77,12 +85,54 @@ check_databases() {
   done
 }
 
+check_instances() {
+  local instance state verb=started
+  [ "$action" = start ] || verb=stopped
+  for instance in "${instances[@]}"; do
+    state=$(instance_state "$instance")
+    case "$action:$state" in
+      start:stopped | stop:running) pending_instances+=("$instance") ;;
+      start:running | start:pending | stop:stopped | stop:stopping) echo "instance $instance is already $state" ;;
+      *)
+        echo "instance $instance is $state and cannot be $verb now; nothing was changed" >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
 start_databases() {
   local identifier
   for identifier in "${pending_databases[@]}"; do
     echo "starting database $identifier"
     aws rds start-db-instance --db-instance-identifier "$identifier" > /dev/null
   done
+}
+
+start_instances() {
+  local instance
+  for instance in "${pending_instances[@]}"; do
+    echo "starting instance $instance"
+    aws ec2 start-instances --instance-ids "$instance" > /dev/null
+  done
+}
+
+wait_for_instances() {
+  local instance
+  if [ "$wait_for_targets" = true ]; then
+    for instance in "${instances[@]}"; do
+      echo "waiting for instance $instance"
+      if ! aws ec2 wait instance-running --instance-ids "$instance"; then
+        echo "instance $instance is not running; its state and state reason:" >&2
+        aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].[State.Name, StateReason.Message]' --output text >&2
+        exit 1
+      fi
+    done
+  fi
+}
+
+wait_for_databases() {
+  local identifier
   if [ "$wait_for_targets" = true ]; then
     for identifier in "${databases[@]}"; do
       echo "waiting for database $identifier"
@@ -96,6 +146,14 @@ stop_databases() {
   for identifier in "${pending_databases[@]}"; do
     echo "stopping database $identifier"
     aws rds stop-db-instance --db-instance-identifier "$identifier" > /dev/null
+  done
+}
+
+stop_instances() {
+  local instance
+  for instance in "${pending_instances[@]}"; do
+    echo "stopping instance $instance"
+    aws ec2 stop-instances --instance-ids "$instance" > /dev/null
   done
 }
 
@@ -116,13 +174,18 @@ scale_services() {
 }
 
 [ "${#databases[@]}" -eq 0 ] || check_databases
+[ "${#instances[@]}" -eq 0 ] || check_instances
 
 if [ "$action" = start ]; then
   [ "${#databases[@]}" -eq 0 ] || start_databases
+  [ "${#instances[@]}" -eq 0 ] || start_instances
+  [ "${#instances[@]}" -eq 0 ] || wait_for_instances
+  [ "${#databases[@]}" -eq 0 ] || wait_for_databases
   [ "${#services[@]}" -eq 0 ] || scale_services
 else
   [ "${#services[@]}" -eq 0 ] || scale_services
   [ "${#pending_databases[@]}" -eq 0 ] || stop_databases
+  [ "${#pending_instances[@]}" -eq 0 ] || stop_instances
 fi
 
 echo "$group: $action done"

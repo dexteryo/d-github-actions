@@ -29,7 +29,7 @@ This repository is public. It contains no account identifiers, hostnames or secr
 | `scripts/promotion-plan.sh`, `scripts/check-image-refs.sh` | Validation of the environment list and of digest-only image references |
 | `scripts/check-no-foreign-identifiers.sh` | Fails on a hashed deny-list of foreign identifiers and on 12-digit numbers other than `123456789012` |
 | `scripts/lambda-deploy.sh` | Validates the inputs, zips the listed files, updates the function code and waits (testable locally with a stub `aws`) |
-| `scripts/env-power.sh` | Reads a schedule group, starts databases before services or stops services before databases, waits (testable locally with a stub `aws`) |
+| `scripts/env-power.sh` | Reads a schedule group, starts databases and EC2 instances before services or stops services before databases and instances, waits (testable locally with a stub `aws`) |
 | `scripts/semver-next.sh`, `scripts/release-gate.sh`, `scripts/release-version.sh` | The version arithmetic and the release checks behind those actions (testable locally with a stub `gh` and `aws`) |
 | `scripts/check-deployment.sh` | Decides from `describe-services` JSON whether the new revision rolled out (0 done, 10 keep polling, 1 failed) |
 | `scripts/terraform-plan-summary.sh`, `scripts/terraform-plan-comment.sh`, `scripts/upsert-pr-comment.sh` | One-line plan summary from the exit code and log; markdown body of the pull request comment, ending in a hidden marker; edit the comment that carries the marker, or create it |
@@ -125,12 +125,22 @@ The runner needs `zip`; GitHub's `ubuntu-latest` has it. See `examples/caller-la
 
 The `env-schedule` module of `d-tf-modules` stops a non-production environment on a cron and, optionally, starts it on another. `.github/workflows/env-power.yml` does the same on demand, for an environment that only runs when someone needs it.
 
-It does not keep its own list of services and databases. It reads the schedules in the group, takes the `start-*` or `stop-*` ones, and replays their targets now:
+It does not keep its own list of services, databases and EC2 instances. It reads the schedules in the group, takes the `start-*` or `stop-*` ones, and replays their targets now:
 
-1. Start: every stopped database starts, the job waits until all are available, then every service gets the desired count of its start schedule and the job waits for the services to settle.
-2. Stop: every service scales to zero, then every available database stops. The job does not wait for databases to finish stopping.
+1. Start: every stopped database and instance starts, the job waits until all instances are running and all databases are available, then every service gets the desired count of its start schedule and the job waits for the services to settle.
+2. Stop: every service scales to zero, then every available database and every running instance stops. The job does not wait for databases or instances to finish stopping.
 
-The job checks every database before it changes anything. One already in the wanted state is left alone; one in any other state (backing up, modifying) fails the job with nothing changed.
+The job checks every database and every instance before it changes anything. One already in the wanted state, or on its way there, is left alone; one in any other state (a database backing up or modifying, an instance still stopping when you press start) fails the job with nothing changed.
+
+Instances need a release after `v0.8.0`; that one and earlier ignore `start-ec2-*` and `stop-ec2-*` schedules.
+
+For instances the operator role needs these permissions, which `env-schedule` grants when it is given instances:
+
+- `ec2:DescribeInstances` on `*`, because EC2 has no resource-level permission for it.
+- `ec2:StartInstances` and `ec2:StopInstances` on the instances of the group.
+- `kms:CreateGrant` on the key of each encrypted volume, when that is a customer-managed key. The module grants it only when the instance's `kms_key_arn` is set.
+
+Without the last one EC2 accepts the start and the instance falls back to `stopped`. With `wait` on, the job then fails, names the instance and prints its state and state reason (`Client.InternalError` points at the key). That takes about 10 minutes, the limit of the AWS CLI waiter, which doesn't treat `stopped` as a failure. With `wait` off the job passes and nothing reports it.
 
 | Input | Required | Description |
 | --- | --- | --- |
@@ -139,7 +149,7 @@ The job checks every database before it changes anything. One already in the wan
 | `role-to-assume` | yes | The `operator_role_arn` output of `env-schedule` |
 | `schedule-group` | yes | The `schedule_group_name` output of `env-schedule` |
 | `action` | yes | `start` or `stop` |
-| `wait` | no | Default `true`: wait for databases and services |
+| `wait` | no | Default `true`: on start, wait for instances, databases and services; on stop, for services |
 | `timeout-minutes` | no | Default `30`. A database takes about 5 to 10 minutes to start |
 
 Runs for the same group queue rather than overlap. See `examples/caller-env-power.yml`.

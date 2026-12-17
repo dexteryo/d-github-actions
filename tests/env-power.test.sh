@@ -52,8 +52,8 @@ expect_no_log() {
 
 expect_order() {
   local description=$1 first=$2 second=$3 file=$4 first_line second_line
-  first_line=$(grep -n -m1 -- "$first" "$file" | cut -d: -f1)
-  second_line=$(grep -n -m1 -- "$second" "$file" | cut -d: -f1)
+  first_line=$(grep -n -m1 -- "$first" "$file" | cut -d: -f1 || true)
+  second_line=$(grep -n -m1 -- "$second" "$file" | cut -d: -f1 || true)
   if [ -n "$first_line" ] && [ -n "$second_line" ] && [ "$first_line" -lt "$second_line" ]; then
     echo "ok   - $description"
   else
@@ -109,6 +109,89 @@ expect_log "the second database starts" "rds start-db-instance --db-instance-ide
 
 expect_exit "a group with services only works" 0 services-only available example-int start false
 expect_no_log "no database calls without database schedules" "rds " "$AWS_STUB_LOG"
+
+changes="start-db-instance\|stop-db-instance\|start-instances\|stop-instances\|update-service"
+
+export AWS_STUB_INSTANCE_STATE=stopped
+expect_exit "a stopped environment with an instance starts" 0 with-instance stopped example-int start true
+expect_log "the instance is started" "ec2 start-instances --instance-ids i-1234567890abcdef0" "$AWS_STUB_LOG"
+expect_log "the database beside the instance is started" "rds start-db-instance --db-instance-identifier example-int-postgres" "$AWS_STUB_LOG"
+expect_order "the instance starts before any wait" "ec2 start-instances" "wait" "$AWS_STUB_LOG"
+expect_log "it waits for the instance" "ec2 wait instance-running --instance-ids i-1234567890abcdef0" "$AWS_STUB_LOG"
+expect_order "the instance is running before services scale up" "ec2 wait instance-running" "ecs update-service" "$AWS_STUB_LOG"
+
+expect_exit "start with an instance without waiting" 0 with-instance stopped example-int start false
+expect_order "the instance starts before services scale up" "ec2 start-instances" "ecs update-service" "$AWS_STUB_LOG"
+expect_no_log "no instance wait" "ec2 wait" "$AWS_STUB_LOG"
+
+expect_exit "a stopped instance is not stopped again" 0 with-instance available example-int stop true
+expect_no_log "no stop call for a stopped instance" "ec2 stop-instances" "$AWS_STUB_LOG"
+expect_log "the output says the instance is already stopped" "instance i-1234567890abcdef0 is already stopped" "$work/out.txt"
+expect_log "the database beside a stopped instance still stops" "rds stop-db-instance" "$AWS_STUB_LOG"
+
+export AWS_STUB_INSTANCE_WAIT=failed
+expect_exit "a failed wait for an instance fails the start" 1 with-instance stopped example-int start true
+expect_log "the wait error names the instance" "instance i-1234567890abcdef0 is not running" "$work/err.txt"
+expect_log "the wait error gives the state and its reason" "^stopped.*Client.InternalError: Client error on launch" "$work/err.txt"
+expect_no_log "services do not scale up without the instance" "ecs update-service" "$AWS_STUB_LOG"
+unset AWS_STUB_INSTANCE_WAIT
+
+export AWS_STUB_UNREADABLE_SCHEDULE=example-int-start-ec2-proxy
+expect_exit "an instance schedule that cannot be read fails the start" 254 with-instance stopped example-int start true
+expect_no_log "nothing is changed when an instance schedule cannot be read" "$changes" "$AWS_STUB_LOG"
+unset AWS_STUB_UNREADABLE_SCHEDULE
+
+for state in running pending; do
+  export AWS_STUB_INSTANCE_STATE=$state
+  expect_exit "a $state instance is not started again" 0 with-instance stopped example-int start true
+  expect_no_log "no start call for a $state instance" "ec2 start-instances" "$AWS_STUB_LOG"
+  expect_log "the output says the instance is already $state" "instance i-1234567890abcdef0 is already $state" "$work/out.txt"
+  expect_log "it still waits for a $state instance" "ec2 wait instance-running --instance-ids i-1234567890abcdef0" "$AWS_STUB_LOG"
+done
+
+export AWS_STUB_INSTANCE_STATE=running
+expect_exit "a running environment with an instance stops" 0 with-instance available example-int stop true
+expect_log "the instance is stopped" "ec2 stop-instances --instance-ids i-1234567890abcdef0" "$AWS_STUB_LOG"
+expect_order "services stop before the instance" "ecs wait services-stable" "ec2 stop-instances" "$AWS_STUB_LOG"
+expect_log "the database beside the instance is stopped" "rds stop-db-instance" "$AWS_STUB_LOG"
+
+export AWS_STUB_INSTANCE_STATE=stopping
+expect_exit "a stopping instance is left alone" 0 with-instance available example-int stop true
+expect_no_log "no stop call for a stopping instance" "ec2 stop-instances" "$AWS_STUB_LOG"
+expect_log "the output says the instance is already stopping" "instance i-1234567890abcdef0 is already stopping" "$work/out.txt"
+
+expect_exit "an instance in another state fails the start" 1 with-instance stopped example-int start true
+expect_no_log "nothing is changed when an instance cannot start" "$changes" "$AWS_STUB_LOG"
+expect_log "the start error names the instance" "instance i-1234567890abcdef0 is stopping and cannot be started now; nothing was changed" "$work/err.txt"
+
+export AWS_STUB_INSTANCE_STATE=pending
+expect_exit "an instance in another state fails the stop" 1 with-instance available example-int stop true
+expect_no_log "nothing is changed when an instance cannot stop" "$changes" "$AWS_STUB_LOG"
+expect_log "the stop error names the instance" "instance i-1234567890abcdef0 is pending and cannot be stopped now; nothing was changed" "$work/err.txt"
+
+export AWS_STUB_INSTANCE_STATE=stopped
+expect_exit "a database that cannot start fails a start with an instance" 1 with-instance backing-up example-int start true
+expect_no_log "no instance starts when a database cannot" "$changes" "$AWS_STUB_LOG"
+
+expect_exit "a group with instances only starts" 0 instances-only available example-int start true
+expect_log "the first instance starts" "ec2 start-instances --instance-ids i-0fedcba9876543210" "$AWS_STUB_LOG"
+expect_log "the second instance starts" "ec2 start-instances --instance-ids i-1234567890abcdef0" "$AWS_STUB_LOG"
+expect_no_log "no database or service calls without their schedules" "rds \|ecs " "$AWS_STUB_LOG"
+
+export AWS_STUB_SECOND_INSTANCE_STATE=terminated
+expect_exit "a start fails when any instance cannot start" 1 instances-only available example-int start true
+expect_no_log "no instance starts when a later one cannot" "$changes" "$AWS_STUB_LOG"
+expect_log "the error names the instance that cannot start" "instance i-1234567890abcdef0 is terminated and cannot be started now" "$work/err.txt"
+unset AWS_STUB_SECOND_INSTANCE_STATE
+
+export AWS_STUB_INSTANCE_STATE=running
+expect_exit "a group with instances only stops" 0 instances-only available example-int stop true
+expect_log "the first instance stops" "ec2 stop-instances --instance-ids i-0fedcba9876543210" "$AWS_STUB_LOG"
+expect_log "the second instance stops" "ec2 stop-instances --instance-ids i-1234567890abcdef0" "$AWS_STUB_LOG"
+unset AWS_STUB_INSTANCE_STATE
+
+expect_exit "a group without instances starts" 0 full stopped example-int start true
+expect_no_log "no instance calls without instance schedules" "ec2" "$AWS_STUB_LOG"
 
 expect_exit "a group without schedules fails" 1 empty available example-int start true
 expect_log "the error names the group" "no start schedules found in schedule group example-int" "$work/err.txt"
