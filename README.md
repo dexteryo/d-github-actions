@@ -132,7 +132,7 @@ It does not keep its own list of services, databases and EC2 instances. It reads
 
 The job checks every database and every instance before it changes anything. One already in the wanted state, or on its way there, is left alone; one in any other state (a database backing up or modifying, an instance still stopping when you press start) fails the job with nothing changed.
 
-Instances need a release after `v0.8.0`; that one and earlier ignore `start-ec2-*` and `stop-ec2-*` schedules.
+Instances need `v0.9.0` or later; earlier releases ignore `start-ec2-*` and `stop-ec2-*` schedules.
 
 For instances the operator role needs these permissions, which `env-schedule` grants when it is given instances:
 
@@ -290,7 +290,7 @@ jobs:
       id-token: write
       contents: read
       pull-requests: write
-    uses: dexteryo/d-github-actions/.github/workflows/terraform.yml@v0.8.0
+    uses: dexteryo/d-github-actions/.github/workflows/terraform.yml@v0.9.0
     with:
       working-directory: infra
       roots: |
@@ -337,14 +337,14 @@ Deliberately not carried over: change-ticket automation, per-branch and protecte
 ## Using the actions directly
 
 ```yaml
-- uses: dexteryo/d-github-actions/actions/ecr-build-push@v0.8.0
+- uses: dexteryo/d-github-actions/actions/ecr-build-push@v0.9.0
   id: build
   with:
     aws-region: eu-west-1
     role-to-assume: arn:aws:iam::123456789012:role/example-github-deploy
     ecr-repository: example/app
 
-- uses: dexteryo/d-github-actions/actions/ecs-deploy@v0.8.0
+- uses: dexteryo/d-github-actions/actions/ecs-deploy@v0.9.0
   with:
     aws-region: eu-west-1
     role-to-assume: arn:aws:iam::123456789012:role/example-github-deploy
